@@ -3,13 +3,22 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
+import multer from 'multer';
 import { fileURLToPath } from 'url';
 import Razorpay from 'razorpay';
 import { createClient } from '@supabase/supabase-js';
 import { sendShiprocketOrder } from './shiprocket.js';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
+// import multer form 'multer';
 
+// const multer = require("multer");
+
+// const upload = multer({
+//   limits: {
+//     fileSize: 10 * 1024 * 1024 // 10MB
+//   }
+// });
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -22,7 +31,18 @@ const port = process.env.PORT || 4000;
 const REVIEW_APPROVAL_EMAIL = 'farddinkhan18@gmail.com';
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || '*' }));
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use('/images', express.static(path.join(__dirname, '..', 'public', 'images')));
+
+// Friendly JSON response when the payload is too large
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  if (err.type === 'entity.too.large' || err.status === 413) {
+    return res.status(413).json({ error: 'Payload Too Large' });
+  }
+  return next(err);
+});
 
 const shiprocketRouter = express.Router();
 
@@ -96,6 +116,23 @@ if (process.env.SMTP_HOST && process.env.SMTP_PORT && process.env.SMTP_USER && p
 } else {
   console.warn('SMTP configuration is missing; review approval emails will not be sent.');
 }
+
+// Configure multer for multipart/form-data uploads to public/images/products
+const uploadDir = path.join(__dirname, '..', 'public', 'images', 'products');
+try {
+  fs.mkdirSync(uploadDir, { recursive: true });
+} catch (err) {}
+
+const storage = multer.diskStorage({
+  destination: uploadDir,
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname) || '.png';
+    const filename = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+    cb(null, filename);
+  },
+});
+
+const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } });
 
 function escapeHtml(value = '') {
   return String(value)
@@ -214,6 +251,27 @@ function mapProductForShiprocket(product) {
     ],
     raw: product,
   };
+}
+
+async function saveDataUrlImage(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
+  const match = dataUrl.match(/^data:(image\/[-+a-zA-Z0-9.]+);base64,(.+)$/);
+  if (!match) return null;
+  const mime = match[1];
+  const ext = mime.split('/')[1] || 'png';
+  const base64 = match[2];
+  const buffer = Buffer.from(base64, 'base64');
+  const dir = path.join(__dirname, '..', 'public', 'images', 'products');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const filename = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${ext}`;
+    const filePath = path.join(dir, filename);
+    await fs.promises.writeFile(filePath, buffer);
+    return `/images/products/${filename}`;
+  } catch (err) {
+    console.warn('saveDataUrlImage error:', err.message || err);
+    return null;
+  }
 }
 
 function sendShiprocketFallback(res, key) {
@@ -652,26 +710,78 @@ app.get('/api/admin/categories', async (req, res) => {
   }
 });
 
-app.post('/api/admin/products', async (req, res) => {
+app.post('/api/admin/products', upload.array('images'), async (req, res) => {
   try {
     if (!supabase) {
       return res.status(500).json({ error: 'Server configuration is invalid. Check API env variables.' });
     }
 
-    const { secret, userId, product } = req.body;
+    // Support both JSON payloads (legacy) and multipart/form-data
+    const isMultipart = req.files && req.files.length > 0;
+
+    const secret = req.body.secret || (req.body.product && req.body.product.secret);
+    const userId = req.body.userId || (req.body.product && req.body.product.userId);
+
     if (!adminAccessGranted(secret, userId)) {
       return res.status(403).json({ error: 'Unauthorized.' });
     }
 
-    if (!product || !product.name || !product.slug || !product.price) {
+    // Build product object from multipart fields or JSON body
+    const product = req.body.product ? (typeof req.body.product === 'string' ? JSON.parse(req.body.product) : req.body.product) : {
+      name: req.body.name,
+      slug: req.body.slug,
+      description: req.body.description,
+      short_description: req.body.short_description,
+      price: req.body.price,
+      compare_price: req.body.compare_price,
+      sku: req.body.sku,
+      stock_quantity: req.body.stock_quantity,
+      weight: req.body.weight,
+      category_id: req.body.category_id,
+      images: [],
+      featured: req.body.featured === 'true' || req.body.featured === true,
+      best_seller: req.body.best_seller === 'true' || req.body.best_seller === true,
+      new_arrival: req.body.new_arrival === 'true' || req.body.new_arrival === true,
+      ingredients: req.body.ingredients,
+      how_to_use: req.body.how_to_use,
+      benefits: req.body.benefits,
+      meta_title: req.body.meta_title,
+      meta_description: req.body.meta_description,
+    };
+
+    if ((!product || !product.name || !product.slug || !product.price) && !(req.files && req.body.name)) {
       return res.status(400).json({ error: 'Product name, slug, and price are required.' });
     }
 
+    // Gather images
+    const processedImages = [];
+    if (isMultipart) {
+      for (const f of req.files) {
+        processedImages.push(`/images/products/${f.filename}`);
+      }
+    }
+
+    // also accept images_urls field for comma-separated URLs
+    if (req.body.images_urls) {
+      const urls = String(req.body.images_urls).split(',').map((s) => s.trim()).filter(Boolean);
+      processedImages.push(...urls);
+    }
+
+    // If JSON product.images contains data URLs, save them (backwards compatibility)
     const imageArray = Array.isArray(product.images)
       ? product.images
       : typeof product.images === 'string'
       ? product.images.split(',').map((item) => item.trim()).filter(Boolean)
       : [];
+
+    for (const img of imageArray) {
+      if (typeof img === 'string' && img.startsWith('data:')) {
+        const saved = await saveDataUrlImage(img);
+        if (saved) processedImages.push(saved);
+      } else if (img) {
+        processedImages.push(img);
+      }
+    }
 
     const benefitArray = Array.isArray(product.benefits)
       ? product.benefits
@@ -690,7 +800,7 @@ app.post('/api/admin/products', async (req, res) => {
       stock_quantity: product.stock_quantity ? Number(product.stock_quantity) : 0,
       weight: product.weight || null,
       category_id: product.category_id ? Number(product.category_id) : null,
-      images: imageArray,
+      images: processedImages,
       featured: Boolean(product.featured),
       best_seller: Boolean(product.best_seller),
       new_arrival: Boolean(product.new_arrival),
